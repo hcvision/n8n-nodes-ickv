@@ -1,6 +1,6 @@
 {
 	"name": "@hcvision/n8n-nodes-ickv",
-	"version": "0.0.0",
+	"version": "0.1.8",
 	"description": "n8n community nodes for HCV ICKV services",
 	"license": "MIT",
 	"keywords": [
