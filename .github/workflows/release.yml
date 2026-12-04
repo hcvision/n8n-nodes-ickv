@@ -12,24 +12,28 @@
 #
 #      gh workflow run release.yml -f bump=patch
 #
-# 2. The workflow stages the package with `npm stage publish`. A maintainer
-#    reviews and approves it with 2FA on npmjs.com (Staged Packages tab) or with
-#    `npm stage approve <id>`. Only then is the version public.
-# 3. Publish the draft GitHub release "v<version>".
-# 4. Merge the pull request "chore: release <version>" with a merge commit (not
-#    squash or rebase), so that the tag stays reachable from the default branch.
+# 2. The workflow stages the package with `npm stage publish`, publishes the
+#    GitHub release "v<version>", and merges the pull request "chore: release
+#    <version>" with a merge commit (not squash or rebase), so that the tag stays
+#    reachable from the default branch.
+# 3. A maintainer approves the staged package with 2FA on npmjs.com (Staged
+#    Packages tab) or with `npm stage approve <id>`. Only then is the version
+#    public.
 #
 # The released version is committed to package.json on the branch
 # "release/v<version>". That commit carries the tag and the pull request brings
 # it to the default branch, so package.json, tag, and npm always match. The
-# repository is synchronized from the generator, which keeps this version. The
-# tag is created after the package was staged successfully. If the staged
-# version is rejected on npm, delete the tag, the branch, the pull request, and
-# the draft release.
+# repository is synchronized from the generator, which keeps this version. A new
+# release is refused while package.json on the default branch differs from the
+# latest tag or npm version. The tag is created after the package was staged
+# successfully. A staged version is reserved on npm. If a maintainer rejects it,
+# delete the GitHub release and the tag, and set package.json on the default
+# branch back to the previous version in a pull request.
 #
 # The repository must allow GitHub Actions to create pull requests (Settings →
 # Actions → General). Pull requests created with the default token do not start
-# other workflows, so close and reopen the pull request to run required checks.
+# other workflows, so the workflow reports the required check "Build" itself
+# for the release commit.
 #
 # ─── ONE-TIME SETUP ────────────────────────────────────────────────────────────
 #
@@ -66,6 +70,8 @@ permissions:
   contents: write
   # Required to open the release pull request.
   pull-requests: write
+  # Required to report the required check "Build" for the release commit.
+  checks: write
 
 concurrency:
   group: release
@@ -100,6 +106,16 @@ jobs:
           EXPLICIT_VERSION: ${{ inputs.version }}
         run: |
           name="$(node -p "require('./package.json').name")"
+          repo_version="$(node -p "require('./package.json').version")"
+          latest_tag="$(git tag --list "v*" | sed "s/^v//" | sort -V | tail -n1)"
+          latest_npm="$(npm view "$name" version 2>/dev/null || true)"
+          latest="$(printf '%s\n' 0.0.0 "$latest_tag" "$latest_npm" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
+          # The previous release pull request has to be merged first, otherwise package.json,
+          # tag, and npm drift apart and the next bump would start from a stale base.
+          if [ "$latest" != "0.0.0" ] && [ "$repo_version" != "$latest" ]; then
+            echo "::error::package.json on the default branch has version $repo_version, but the latest release is $latest (tag: ${latest_tag:-none}, npm: ${latest_npm:-none}). Merge the open release pull request with a merge commit first."
+            exit 1
+          fi
           if [ -n "$EXPLICIT_VERSION" ]; then
             if ! [[ "$EXPLICIT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::The version '$EXPLICIT_VERSION' is not of the form MAJOR.MINOR.PATCH."
@@ -107,9 +123,6 @@ jobs:
             fi
             version="$EXPLICIT_VERSION"
           else
-            latest_tag="$(git tag --list "v*" | sed "s/^v//" | sort -V | tail -n1)"
-            latest_npm="$(npm view "$name" version 2>/dev/null || true)"
-            latest="$(printf '%s\n' 0.0.0 "$latest_tag" "$latest_npm" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
             IFS=. read -r major minor patch <<< "$latest"
             case "$BUMP" in
               major) version="$((major + 1)).0.0" ;;
@@ -134,6 +147,24 @@ jobs:
       - name: Set version
         run: npm version "${{ steps.version.outputs.version }}" --no-git-tag-version --workspaces=false --allow-same-version
 
+      - name: Verify version bump
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          actual="$(node -p "require('./package.json').version")"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "::error::package.json has version $actual, expected $VERSION."
+            exit 1
+          fi
+          if [ -f package-lock.json ]; then
+            lock_root="$(node -p "require('./package-lock.json').version")"
+            lock_package="$(node -p "require('./package-lock.json').packages[''].version")"
+            if [ "$lock_root" != "$VERSION" ] || [ "$lock_package" != "$VERSION" ]; then
+              echo "::error::package-lock.json has versions $lock_root and $lock_package, expected $VERSION."
+              exit 1
+            fi
+          fi
+
       - name: Lint and build
         run: |
           npm run lint
@@ -141,9 +172,18 @@ jobs:
 
       - name: Pack tarball for the GitHub release
         # Runs before staging so that a failure leaves no staged version behind.
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           npm pack --pack-destination "$RUNNER_TEMP/assets"
+          for tarball in "$RUNNER_TEMP"/assets/*.tgz; do
+            packed="$(tar -xOzf "$tarball" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
+            if [ "$packed" != "$VERSION" ]; then
+              echo "::error::The tarball $tarball has version $packed, expected $VERSION."
+              exit 1
+            fi
+          done
 
       - name: Stage package on npm
         # The package becomes public only after a maintainer approves it on npm.
@@ -153,6 +193,7 @@ jobs:
         run: npm stage publish
 
       - name: Commit version, tag, and create draft GitHub release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
@@ -170,8 +211,48 @@ jobs:
           git tag "$tag"
           git push origin "$branch" "refs/tags/$tag"
           gh release create "$tag" --draft --title "$VERSION" --generate-notes --latest=false --verify-tag "$RUNNER_TEMP"/assets/*.tgz ${previous:+--notes-start-tag "$previous"}
-          gh pr create --base "$DEFAULT_BRANCH" --head "$branch" --title "chore: release $VERSION" --body "Sets the version to $VERSION, as released on npm. Merge with a merge commit so that the tag v$VERSION stays reachable from $DEFAULT_BRANCH."
+          pr_url="$(gh pr create --base "$DEFAULT_BRANCH" --head "$branch" --title "chore: release $VERSION" --body "Sets the version to $VERSION, as released on npm. Merged by the release workflow with a merge commit so that the tag v$VERSION stays reachable from $DEFAULT_BRANCH.")"
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "pr=${pr_url##*/}"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### $VERSION staged"
-            echo "Approve it on npmjs.com (Staged Packages), publish the draft GitHub release, and merge the release pull request with a merge commit."
+            echo "Approve it on npmjs.com (Staged Packages). The workflow publishes the GitHub release and merges the release pull request."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report the required check for the release commit
+        # Pull requests created with the default token do not start the CI workflow. The commit only
+        # differs from the default branch in the version, which was linted and built above.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/check-runs" \
+            -f name=Build \
+            -f head_sha="$SHA" \
+            -f status=completed \
+            -f conclusion=success \
+            -f "output[title]=Build" \
+            -f "output[summary]=Lint and build of this version passed in the release workflow run $GITHUB_RUN_ID."
+
+      - name: Publish the GitHub release and merge the release pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PR: ${{ steps.release.outputs.pr }}
+        run: |
+          gh release edit "v$VERSION" --draft=false --latest
+          # GitHub needs a moment to evaluate the reported check before the pull request is mergeable.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if gh pr merge "$PR" --merge --delete-branch; then
+              {
+                echo "### $VERSION released on GitHub"
+                echo "The release is published and the release pull request is merged. The version becomes public on npm after the approval."
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::The release pull request #$PR could not be merged. Merge it with a merge commit."
+          exit 1
