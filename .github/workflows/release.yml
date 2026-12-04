@@ -7,42 +7,44 @@
 #
 # ─── RELEASE PROCESS ───────────────────────────────────────────────────────────
 #
-# 1. Actions → Release → Run workflow, then select the package and the version
-#    bump (or enter an explicit version). From another system:
+# 1. Actions → Release → Run workflow, then select the version bump (or enter an
+#    explicit version). From another system:
 #
-#      gh workflow run release.yml -f package=<package> -f bump=patch
+#      gh workflow run release.yml -f bump=patch
 #
 # 2. The workflow stages the package with `npm stage publish`. A maintainer
 #    reviews and approves it with 2FA on npmjs.com (Staged Packages tab) or with
 #    `npm stage approve <id>`. Only then is the version public.
-# 3. Publish the draft GitHub release "<package>-v<version>".
+# 3. Publish the draft GitHub release "v<version>".
+# 4. Merge the pull request "chore: release <version>" with a merge commit (not
+#    squash or rebase), so that the tag stays reachable from the default branch.
 #
-# The version is not stored in the repository: package.json contains a
-# placeholder, and the version is set only in the build. The tag is created
-# after the package was staged successfully. If the staged version is rejected
-# on npm, delete the tag and the draft release.
+# The released version is committed to package.json on the branch
+# "release/v<version>". That commit carries the tag and the pull request brings
+# it to the default branch, so package.json, tag, and npm always match. The
+# repository is synchronized from the generator, which keeps this version. The
+# tag is created after the package was staged successfully. If the staged
+# version is rejected on npm, delete the tag, the branch, the pull request, and
+# the draft release.
+#
+# The repository must allow GitHub Actions to create pull requests (Settings →
+# Actions → General). Pull requests created with the default token do not start
+# other workflows, so close and reopen the pull request to run required checks.
 #
 # ─── ONE-TIME SETUP ────────────────────────────────────────────────────────────
 #
-# For each package on npmjs.com: Settings → Trusted Publisher → GitHub Actions,
+# On npmjs.com for this package: Settings → Trusted Publisher → GitHub Actions,
 # with this repository and the workflow name "release.yml". Do not allow
 # `npm publish`, so that every release needs an approval. Optionally set
 # Publishing access to "Require two-factor authentication and disallow tokens".
 
 name: Release
 
-run-name: Release ${{ inputs.package }} (${{ inputs.version || inputs.bump }})
+run-name: Release ${{ inputs.version || inputs.bump }}
 
 on:
   workflow_dispatch:
     inputs:
-      package:
-        description: Package directory to release
-        type: choice
-        required: true
-        options:
-          - ickv
-          - iff
       bump:
         description: Version bump based on the latest released version
         type: choice
@@ -60,20 +62,20 @@ on:
 permissions:
   # Required to mint an OIDC token for npm provenance attestation.
   id-token: write
-  # Required to push the tag and create the GitHub release.
+  # Required to push the release branch and tag and to create the GitHub release.
   contents: write
+  # Required to open the release pull request.
+  pull-requests: write
 
 concurrency:
-  group: release-${{ inputs.package }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   release:
-    name: Release ${{ inputs.package }}
+    name: Release
     runs-on: ubuntu-latest
     if: github.ref_name == github.event.repository.default_branch
-    env:
-      PACKAGE: ${{ inputs.package }}
 
     steps:
       - uses: actions/checkout@v4
@@ -93,7 +95,6 @@ jobs:
 
       - name: Determine version
         id: version
-        working-directory: ${{ inputs.package }}
         env:
           BUMP: ${{ inputs.bump }}
           EXPLICIT_VERSION: ${{ inputs.version }}
@@ -106,7 +107,7 @@ jobs:
             fi
             version="$EXPLICIT_VERSION"
           else
-            latest_tag="$(git tag --list "$PACKAGE-v*" | sed "s/^$PACKAGE-v//" | sort -V | tail -n1)"
+            latest_tag="$(git tag --list "v*" | sed "s/^v//" | sort -V | tail -n1)"
             latest_npm="$(npm view "$name" version 2>/dev/null || true)"
             latest="$(printf '%s\n' 0.0.0 "$latest_tag" "$latest_npm" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
             IFS=. read -r major minor patch <<< "$latest"
@@ -120,30 +121,26 @@ jobs:
             echo "::error::$name@$version is already published on npm."
             exit 1
           fi
-          if git rev-parse --verify --quiet "refs/tags/$PACKAGE-v$version" > /dev/null; then
-            echo "::error::The tag '$PACKAGE-v$version' already exists."
+          if git rev-parse --verify --quiet "refs/tags/v$version" > /dev/null; then
+            echo "::error::The tag 'v$version' already exists."
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing $name@$version"
 
       - name: Install dependencies
-        working-directory: ${{ inputs.package }}
         run: npm ci
 
       - name: Set version
-        working-directory: ${{ inputs.package }}
         run: npm version "${{ steps.version.outputs.version }}" --no-git-tag-version --workspaces=false --allow-same-version
 
       - name: Lint and build
-        working-directory: ${{ inputs.package }}
         run: |
           npm run lint
           npm run build
 
       - name: Pack tarball for the GitHub release
         # Runs before staging so that a failure leaves no staged version behind.
-        working-directory: ${{ inputs.package }}
         run: |
           mkdir -p "$RUNNER_TEMP/assets"
           npm pack --pack-destination "$RUNNER_TEMP/assets"
@@ -151,22 +148,30 @@ jobs:
       - name: Stage package on npm
         # The package becomes public only after a maintainer approves it on npm.
         # RELEASE_MODE satisfies the n8n-node prepublish guard.
-        working-directory: ${{ inputs.package }}
         env:
           RELEASE_MODE: 'true'
         run: npm stage publish
 
-      - name: Tag and create draft GitHub release
+      - name: Commit version, tag, and create draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          tag="$PACKAGE-v$VERSION"
-          previous="$(git tag --list "$PACKAGE-v*" | sort -V | tail -n1)"
+          tag="v$VERSION"
+          branch="release/$tag"
+          previous="$(git tag --list "v*" | sort -V | tail -n1)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add package.json
+          [ -f package-lock.json ] && git add package-lock.json
+          git commit -m "chore: release $VERSION"
           git tag "$tag"
-          git push origin "refs/tags/$tag"
-          gh release create "$tag" --draft --title "$PACKAGE $VERSION" --generate-notes --latest=false --verify-tag "$RUNNER_TEMP"/assets/*.tgz ${previous:+--notes-start-tag "$previous"}
+          git push origin "$branch" "refs/tags/$tag"
+          gh release create "$tag" --draft --title "$VERSION" --generate-notes --latest=false --verify-tag "$RUNNER_TEMP"/assets/*.tgz ${previous:+--notes-start-tag "$previous"}
+          gh pr create --base "$DEFAULT_BRANCH" --head "$branch" --title "chore: release $VERSION" --body "Sets the version to $VERSION, as released on npm. Merge with a merge commit so that the tag v$VERSION stays reachable from $DEFAULT_BRANCH."
           {
-            echo "### $PACKAGE $VERSION staged"
-            echo "Approve it on npmjs.com (Staged Packages) and then publish the draft GitHub release."
+            echo "### $VERSION staged"
+            echo "Approve it on npmjs.com (Staged Packages), publish the draft GitHub release, and merge the release pull request with a merge commit."
           } >> "$GITHUB_STEP_SUMMARY"
