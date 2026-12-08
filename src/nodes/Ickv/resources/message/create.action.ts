@@ -50,24 +50,44 @@ export const createFields: INodeProperties[] = [
 		routing: bodyField<PostPostfachMessagesInput>('Body'),
 	},
 	{
+		displayName: 'Subject Type',
+		name: 'subjectType',
+		type: 'options',
+		default: 'freeText',
+		description: 'How the subject is set. Depends on the subject mode of the mailbox.',
+		displayOptions: { show },
+		options: [
+			{
+				name: 'Free Text',
+				value: 'freeText',
+				description: 'Enter the subject as text. Use this if the mailbox uses direct subjects.',
+			},
+			{
+				name: 'Subject Topic',
+				value: 'subjectTopic',
+				description:
+					'Select a subject topic by its ID. Use this if the mailbox uses subject topics.',
+			},
+		],
+	},
+	{
 		displayName: 'Subject',
 		name: 'subject',
 		type: 'string',
+		required: true,
 		default: '',
 		placeholder: 'e.g. "Update on your request"',
-		description:
-			'Free-text subject. Required if the mailbox uses direct subjects; must be empty if it uses subject topics.',
-		displayOptions: { show },
+		displayOptions: { show: { ...show, subjectType: ['freeText'] } },
 		routing: bodyField<PostPostfachMessagesInput>('Subject'),
 	},
 	{
 		displayName: 'Subject Topic ID',
 		name: 'subjectTopicId',
 		type: 'string',
+		required: true,
 		default: '',
-		description:
-			'GUID of the subject topic. Required if the mailbox uses subject topics; must be empty if it uses direct subjects.',
-		displayOptions: { show },
+		description: 'GUID of the subject topic',
+		displayOptions: { show: { ...show, subjectType: ['subjectTopic'] } },
 		routing: bodyField<PostPostfachMessagesInput>('SubjectTopicId'),
 	},
 	{
